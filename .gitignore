@@ -1,5 +1,7 @@
 /target/
 Cargo.lock
 src/opening_book/*.bin
+src/opening_book/book.json
 /.venv/
 /python_libs/
+AUDIT.md
