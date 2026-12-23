@@ -1,43 +1,62 @@
 use crate::engine::board::{Bitboards, Color};
-use crate::opening_book::book;
-use crate::engine::evaluation::evaluation; 
-use crate::engine::make_move; 
-use crate::engine::movegen::Move;
+use crate::engine::evaluation::evaluation;
 use crate::engine::game_over;
+use crate::engine::make_move;
+use crate::engine::movegen::Move;
+use crate::opening_book::book;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::collections::HashMap;
 
+pub const INF: i32 = 1_000_000;
+pub const MATE_SCORE: i32 = 100_000;
+
 pub fn opposite(color: Color) -> Color {
-    let opposite = match color {
+    match color {
         Color::White => Color::Black,
         Color::Black => Color::White,
-    };
-    opposite
+    }
 }
-fn negamax(board: &Bitboards, depth: u32, color: Color, mut alpha: i32, beta: i32) -> i32 {
-    if depth == 0 {
-        let eval = evaluation(board, color);
-        return eval;
-    }
-    if game_over::checkmate(board, color) {
-        return -10_000;
-    }
 
+fn negamax(
+    board: &Bitboards,
+    depth: u32,
+    ply: i32,
+    color: Color,
+    mut alpha: i32,
+    beta: i32,
+) -> i32 {
+    // Check terminal checkmate / stalemate before depth == 0 so horizon mates & stalemates are never missed
     let moves = make_move::generate_legal_moves(board, color);
     if moves.is_empty() {
-        return 0; // Stalemate
+        return if make_move::is_check(board, color) {
+            -MATE_SCORE + ply
+        } else {
+            0 // Stalemate
+        };
     }
 
-    let mut best = i32::MIN;
+    if ply > 0 && (game_over::fifty_move_rule(board) || game_over::insufficient_material(board)) {
+        return 0;
+    }
+
+    if depth == 0 {
+        return evaluation(board, color);
+    }
+
+    let mut best = -INF;
     for mv in moves {
         let mut clone = board.clone();
         make_move::apply_move(&mut clone, &mv, color);
 
-        // Flip alpha & beta, and flip color
-        let score = -negamax(&clone, depth - 1, opposite(color), -beta, -alpha);
+        // Flip alpha & beta, advance ply, and flip color
+        let score = -negamax(&clone, depth - 1, ply + 1, opposite(color), -beta, -alpha);
 
-        best = best.max(score);
-        alpha = alpha.max(score);
+        if score > best {
+            best = score;
+        }
+        if score > alpha {
+            alpha = score;
+        }
 
         if alpha >= beta {
             break;
@@ -45,6 +64,38 @@ fn negamax(board: &Bitboards, depth: u32, color: Color, mut alpha: i32, beta: i3
     }
 
     best
+}
+
+/// Pure alpha-beta root search (without terminal UI side-effects), returning `(best_move, best_score)`.
+pub fn search_best_move(board: &Bitboards, depth: u32, color: Color) -> Option<(Move, i32)> {
+    let moves = make_move::generate_legal_moves(board, color);
+    if moves.is_empty() {
+        return None;
+    }
+
+    let mut alpha = -INF;
+    let beta = INF;
+    let mut best_score = -INF;
+    let mut best_move_found = None;
+    let child_depth = depth.saturating_sub(1);
+
+    for mv in moves {
+        let mut clone = board.clone();
+        make_move::apply_move(&mut clone, &mv, color);
+        let score = -negamax(&clone, child_depth, 1, opposite(color), -beta, -alpha);
+        if score > best_score {
+            best_score = score;
+            best_move_found = Some(mv);
+        }
+        if score > alpha {
+            alpha = score;
+        }
+        if score == MATE_SCORE - 1 {
+            break;
+        }
+    }
+
+    best_move_found.map(|mv| (mv, best_score))
 }
 
 pub fn best_move(
@@ -55,18 +106,18 @@ pub fn best_move(
     book: &HashMap<String, HashMap<String, book::MoveEntry>>,
     move_count: u8,
 ) -> Option<Move> {
-    let moves = Move::generate_moves_for_side(color, board);
+    let moves = make_move::generate_legal_moves(board, color);
     if moves.is_empty() {
         return None;
     }
 
     if move_count < 11 {
         println!("{}", fen);
-        if let Some(opening_move) = book::opening(book, fen) {
+        if let Some(opening_move) = book::opening(book, fen, board, color) {
             let mut board_clone = board.clone();
             make_move::apply_move(&mut board_clone, &opening_move, color);
             println!("Board before move:");
-            Bitboards::render_board(&board);
+            Bitboards::render_board(board);
             println!("After move:");
             Bitboards::render_board(&board_clone);
             return Some(opening_move);
@@ -79,31 +130,40 @@ pub fn best_move(
     pb.enable_steady_tick(std::time::Duration::from_millis(100));
     pb.set_message("Evaluating position...");
 
-    let mut best_score = i32::MIN;
+    let mut alpha = -INF;
+    let beta = INF;
+    let mut best_score = -INF;
     let mut best_move_search = None;
+    let child_depth = depth.saturating_sub(1);
 
     for mv in moves {
         let mut clone = board.clone();
         make_move::apply_move(&mut clone, &mv, color);
-        let score = -negamax(&clone, depth - 1, opposite(color), i32::MIN + 1, i32::MAX);
+        let score = -negamax(&clone, child_depth, 1, opposite(color), -beta, -alpha);
         if score > best_score {
             best_score = score;
             best_move_search = Some(mv);
         }
-        if score == 10_000 {
+        if score > alpha {
+            alpha = score;
+        }
+        if score == MATE_SCORE - 1 {
             break;
         }
         pb.inc(1);
     }
     pb.finish_with_message("Search completed!");
-    // print board preview for chosen move
-    let mut board_clone = board.clone();
+
+    // Print board preview for chosen move
     if let Some(ref mv) = best_move_search {
+        let mut board_clone = board.clone();
         make_move::apply_move(&mut board_clone, mv, color);
         println!("Board before move:");
+        Bitboards::render_board(board);
+        println!("After move:");
         Bitboards::render_board(&board_clone);
         println!("Engine's choice:");
-        println!("{:?}", mv)
+        println!("{:?}", mv);
     }
     best_move_search
 }

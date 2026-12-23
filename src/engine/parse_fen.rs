@@ -39,7 +39,9 @@
 //! Rust’s functional pipelines (`.split()`, `.map()`, `.rev()`), the code remains
 //! immutable, easy to test, and resistant to "off-by-one" string parsing errors.
 
-use crate::engine::board::Color;
+use crate::engine::board::{Bitboards, Color, PieceType};
+use crate::engine::make_move;
+use crate::engine::movegen::Move;
 
 /// Transforms a FEN piece-placement string into a flattened 64-character board map.
 ///
@@ -176,27 +178,246 @@ pub fn side_to_move(fen: &str) -> Option<Color> {
     }
 }
 
-/// Updates the piece-placement portion of a FEN string based on a move.
+/// Parses a full FEN string (4 to 6 fields) into a [`Bitboards`] state and active [`Color`].
 ///
-/// This function performs a "lightweight" move update by expanding the FEN
-/// into a 2D grid, moving the character from the source square to the
-/// destination, and re-compressing the grid into FEN format.
+/// Supported fields:
+/// 1. Piece placement (8 `/` ranks, 64 squares)
+/// 2. Active color (`w` or `b`)
+/// 3. Castling availability (`KQkq` subset or `-`)
+/// 4. En passant target square (`a1`..`h8` or `-`)
+/// 5. Halfmove clock (optional, defaults to `0`)
+/// 6. Fullmove number (optional, defaults to `1`)
+pub fn parse_full_fen(fen: &str) -> Result<(Bitboards, Color), String> {
+    let fields: Vec<&str> = fen.split_whitespace().collect();
+    if fields.len() < 4 || fields.len() > 6 {
+        return Err(format!(
+            "Invalid FEN '{}': expected 4 to 6 fields, found {}",
+            fen,
+            fields.len()
+        ));
+    }
+
+    let mut board = Bitboards {
+        boards: [[0u64; 6]; 2],
+        en_passant_square: None,
+        white_kingside: false,
+        white_queenside: false,
+        black_kingside: false,
+        black_queenside: false,
+        halfmove_clock: 0,
+        fullmove_number: 1,
+    };
+
+    // 1. Piece placement
+    let ranks: Vec<&str> = fields[0].split('/').collect();
+    if ranks.len() != 8 {
+        return Err(format!(
+            "Invalid FEN placement '{}': expected 8 ranks, found {}",
+            fields[0],
+            ranks.len()
+        ));
+    }
+
+    for (fen_rank_idx, rank_str) in ranks.iter().enumerate() {
+        let board_rank = 7 - fen_rank_idx; // FEN starts at rank 8 (index 7)
+        let mut file: usize = 0;
+        for c in rank_str.chars() {
+            if let Some(empty) = c.to_digit(10) {
+                if !(1..=8).contains(&empty) {
+                    return Err(format!("Invalid digit '{}' in FEN placement", c));
+                }
+                file += empty as usize;
+            } else {
+                if file >= 8 {
+                    return Err(format!("Rank '{}' in FEN exceeds 8 files", rank_str));
+                }
+                let color = if c.is_ascii_uppercase() {
+                    Color::White
+                } else if c.is_ascii_lowercase() {
+                    Color::Black
+                } else {
+                    return Err(format!("Invalid character '{}' in FEN placement", c));
+                };
+                let piece = match c.to_ascii_lowercase() {
+                    'p' => PieceType::Pawn,
+                    'n' => PieceType::Knight,
+                    'b' => PieceType::Bishop,
+                    'r' => PieceType::Rook,
+                    'q' => PieceType::Queen,
+                    'k' => PieceType::King,
+                    _ => return Err(format!("Invalid piece '{}' in FEN placement", c)),
+                };
+                let sq = (board_rank * 8 + file) as u8;
+                Bitboards::add_piece(&mut board, color, piece, sq);
+                file += 1;
+            }
+        }
+        if file != 8 {
+            return Err(format!(
+                "Rank '{}' in FEN has {} files instead of 8",
+                rank_str, file
+            ));
+        }
+    }
+
+    // 2. Side to move
+    let color = match fields[1] {
+        "w" => Color::White,
+        "b" => Color::Black,
+        other => return Err(format!("Invalid active color '{}' in FEN", other)),
+    };
+
+    // 3. Castling rights
+    if fields[2] != "-" {
+        for c in fields[2].chars() {
+            match c {
+                'K' => board.white_kingside = true,
+                'Q' => board.white_queenside = true,
+                'k' => board.black_kingside = true,
+                'q' => board.black_queenside = true,
+                _ => return Err(format!("Invalid castling flag '{}' in FEN", c)),
+            }
+        }
+    }
+
+    // 4. En passant target square
+    if fields[3] != "-" {
+        let bytes = fields[3].as_bytes();
+        if bytes.len() != 2
+            || !(b'a'..=b'h').contains(&bytes[0])
+            || !(b'1'..=b'8').contains(&bytes[1])
+        {
+            return Err(format!("Invalid en passant square '{}' in FEN", fields[3]));
+        }
+        let sq = (bytes[1] - b'1') * 8 + (bytes[0] - b'a');
+        board.en_passant_square = Some(sq);
+    }
+
+    // 5. Halfmove clock
+    if fields.len() >= 5 {
+        board.halfmove_clock = fields[4]
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid halfmove clock '{}' in FEN", fields[4]))?;
+    }
+
+    // 6. Fullmove number
+    if fields.len() >= 6 {
+        let fm = fields[5]
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid fullmove number '{}' in FEN", fields[5]))?;
+        if fm == 0 {
+            return Err("Fullmove number in FEN must be >= 1".to_string());
+        }
+        board.fullmove_number = fm;
+    }
+
+    Ok((board, color))
+}
+
+/// Converts a [`Bitboards`] state into a 64-character flat board string (`a1..h8`).
+pub fn board_to_flat_board(board: &Bitboards) -> String {
+    const CHARS: [[char; 6]; 2] = [
+        ['P', 'N', 'B', 'R', 'Q', 'K'],
+        ['p', 'n', 'b', 'r', 'q', 'k'],
+    ];
+    let mut cells = ['.'; 64];
+    for color_idx in 0..2 {
+        for piece_idx in 0..6 {
+            let mut bb = board.boards[color_idx][piece_idx];
+            while bb != 0 {
+                let sq = bb.trailing_zeros() as usize;
+                bb &= bb - 1;
+                cells[sq] = CHARS[color_idx][piece_idx];
+            }
+        }
+    }
+    cells.iter().collect()
+}
+
+/// Serializes a [`Bitboards`] state and active [`Color`] into a full 6-field FEN string.
+pub fn board_to_fen(board: &Bitboards, side_to_move: Color) -> String {
+    let placement = flat_board_to_fen(&board_to_flat_board(board));
+    let side = match side_to_move {
+        Color::White => "w",
+        Color::Black => "b",
+    };
+
+    let mut castling = String::new();
+    if board.white_kingside {
+        castling.push('K');
+    }
+    if board.white_queenside {
+        castling.push('Q');
+    }
+    if board.black_kingside {
+        castling.push('k');
+    }
+    if board.black_queenside {
+        castling.push('q');
+    }
+    if castling.is_empty() {
+        castling.push('-');
+    }
+
+    let ep = match board.en_passant_square {
+        Some(sq) if sq < 64 => {
+            let file = (b'a' + (sq % 8)) as char;
+            let rank = (b'1' + (sq / 8)) as char;
+            format!("{}{}", file, rank)
+        }
+        _ => "-".to_string(),
+    };
+
+    format!(
+        "{} {} {} {} {} {}",
+        placement,
+        side,
+        castling,
+        ep,
+        board.halfmove_clock,
+        board.fullmove_number.max(1)
+    )
+}
+
+/// Updates a FEN string after a move (supports both full 6-field FENs and 1-field piece-placement FENs).
 ///
-/// # Arguments
-///
-/// * `from` - The starting UCI square (e.g., "e2").
-/// * `to` - The destination UCI square (e.g., "e4").
-/// * `fen` - The current full FEN string.
-///
-/// # Returns
-///
-/// Returns a [`String`] containing the updated **piece-placement** part of the FEN.
-///
-/// # Note
-///
-/// This function currently only updates the board layout. It does not update
-/// side-to-move, castling rights, en passant squares, or move counters.
+/// Correctly handles special chess rules including castling rook movement,
+/// en passant pawn removal, pawn promotion (e.g. `to = "a8n"` or default Queen),
+/// and full FEN metadata updates (active color, castling rights, en passant square, clocks).
 pub fn update_fen(from: &str, to: &str, fen: &str) -> String {
+    let to_sq_str = &to[..2];
+    let promo_char = to.chars().nth(2).map(|c| c.to_ascii_lowercase());
+
+    // Full FEN (4-6 fields): update via engine state machine so all 6 fields stay synchronized
+    if fen.split_whitespace().count() >= 4 {
+        if let Ok((mut board, color)) = parse_full_fen(fen) {
+            let uci = if let Some(p) = promo_char {
+                format!("{}{}{}", from, to_sq_str, p)
+            } else {
+                format!("{}{}", from, to_sq_str)
+            };
+
+            // Try matching a legal move first (handles default 'q' if promotion char omitted)
+            let mv_opt = Move::uci_user_parser(&uci, &board, color).or_else(|| {
+                if promo_char.is_none() {
+                    Move::uci_user_parser(&format!("{}q", uci), &board, color)
+                } else {
+                    None
+                }
+            });
+
+            if let Some(mv) = mv_opt {
+                make_move::apply_move(&mut board, &mv, color);
+                let next_color = match color {
+                    Color::White => Color::Black,
+                    Color::Black => Color::White,
+                };
+                return board_to_fen(&board, next_color);
+            }
+        }
+    }
+
+    // Fallback / 1-field piece-placement FEN update (handles castling, en passant, and promotion)
     let board_part = fen.split_whitespace().next().unwrap();
 
     let mut board: Vec<Vec<char>> = board_part
@@ -204,8 +425,8 @@ pub fn update_fen(from: &str, to: &str, fen: &str) -> String {
         .map(|rank| {
             let mut row = Vec::new();
             for c in rank.chars() {
-                if c.is_digit(10) {
-                    for _ in 0..c.to_digit(10).unwrap() {
+                if let Some(d) = c.to_digit(10) {
+                    for _ in 0..d {
                         row.push('.');
                     }
                 } else {
@@ -217,17 +438,48 @@ pub fn update_fen(from: &str, to: &str, fen: &str) -> String {
         .collect();
 
     let square_to_idx = |sq: &str| -> (usize, usize) {
-        let file = (sq.chars().nth(0).unwrap() as u8 - b'a') as usize;
-        let rank = (sq.chars().nth(1).unwrap().to_digit(10).unwrap() - 1) as usize;
+        let file = (sq.as_bytes()[0] - b'a') as usize;
+        let rank = (sq.as_bytes()[1] - b'1') as usize;
         (7 - rank, file)
     };
 
     let (from_row, from_col) = square_to_idx(from);
-    let (to_row, to_col) = square_to_idx(to);
+    let (to_row, to_col) = square_to_idx(to_sq_str);
 
     let piece = board[from_row][from_col];
+    let target_was_empty = board[to_row][to_col] == '.';
+
     board[from_row][from_col] = '.';
-    board[to_row][to_col] = piece;
+
+    // En passant capture on 2D grid: pawn moves diagonally onto an empty square
+    if (piece == 'P' || piece == 'p') && from_col != to_col && target_was_empty {
+        board[from_row][to_col] = '.';
+    }
+
+    // Castling rook movement on 2D grid
+    if piece == 'K' && from == "e1" && to_sq_str == "g1" {
+        board[7][7] = '.';
+        board[7][5] = 'R';
+    } else if piece == 'K' && from == "e1" && to_sq_str == "c1" {
+        board[7][0] = '.';
+        board[7][3] = 'R';
+    } else if piece == 'k' && from == "e8" && to_sq_str == "g8" {
+        board[0][7] = '.';
+        board[0][5] = 'r';
+    } else if piece == 'k' && from == "e8" && to_sq_str == "c8" {
+        board[0][0] = '.';
+        board[0][3] = 'r';
+    }
+
+    // Promotion on 2D grid
+    let placed_piece = if piece == 'P' && to_row == 0 {
+        promo_char.unwrap_or('q').to_ascii_uppercase()
+    } else if piece == 'p' && to_row == 7 {
+        promo_char.unwrap_or('q').to_ascii_lowercase()
+    } else {
+        piece
+    };
+    board[to_row][to_col] = placed_piece;
 
     let mut new_fen_parts = Vec::new();
     for row in board {

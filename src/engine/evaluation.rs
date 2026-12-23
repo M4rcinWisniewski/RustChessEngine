@@ -23,8 +23,6 @@
 //!   In the **Middlegame**, it seeks safety in the corners; in the **Endgame**,
 //!   it is encouraged to move to the center to become an active attacker.
 //!
-//! [Image of piece-square tables in computer chess]
-//!
 //! ### 3. Mobility Score
 //! Measures "spatial control" by counting the number of pseudo-legal moves
 //! available to each piece, weighted by piece type. An engine with more
@@ -39,8 +37,6 @@
 //! * **Early Flank Pawn Penalty:** Discourages pushing edge pawns too early
 //!   in the opening, which can weaken the King's future home.
 //!
-//! [Image of center control and pawn structure in chess evaluation]
-//!
 //! ## Game Phase Detection
 //! The engine uses [`is_endgame`] to dynamically shift its priorities.
 //! If the Queens are off the board (or very few pieces remain), the engine
@@ -52,132 +48,116 @@ use crate::engine::movegen::Move;
 
 // mobility weight gives mobility a proper weigth in final eval
 
-const PST_WEIGHT: i32 = 5;
+const PST_WEIGHT: i32 = 1;
 
 const CENTRAL_SQUARES: [u8; 4] = [27, 28, 35, 36]; // d4, e4, d5, e5
 
 const RIM_SQUARES: [u8; 16] = [0, 8, 16, 24, 32, 40, 48, 56, 7, 15, 23, 31, 39, 47, 55, 63];
 
-// Piece-square table for pawn
-// White Pawn PST (Encourages advancement and slight center control)
+/// Vertically mirrors a piece-square table across ranks (`sq <-> sq ^ 56`)
+/// so Black's PST is guaranteed symmetric to White's PST in `a1 = 0 .. h8 = 63` coordinates.
+const fn flip_vertical(pst: [i32; 64]) -> [i32; 64] {
+    let mut flipped = [0; 64];
+    let mut sq = 0;
+    while sq < 64 {
+        flipped[sq] = pst[sq ^ 56];
+        sq += 1;
+    }
+    flipped
+}
+
+// All White PSTs are indexed bottom-up matching Bitboards: index 0 = a1 (Rank 1) .. index 63 = h8 (Rank 8).
+
 const WHITE_PAWN_PST: [i32; 64] = [
-    0, 0, 0, 0, 0, 0, 0, 0, // Rank 8 (Promotion handled elsewhere)
+    0, 0, 0, 0, 0, 0, 0, 0, // Rank 1
+    5, 10, 10, -20, -20, 10, 10, 5, // Rank 2 (Starting rank)
+    5, -5, -10, 0, 0, -10, -5, 5, // Rank 3
+    0, 0, 0, 20, 20, 0, 0, 0, // Rank 4
+    5, 5, 10, 25, 25, 10, 5, 5, // Rank 5
+    10, 10, 20, 30, 30, 20, 10, 10, // Rank 6
     50, 50, 50, 50, 50, 50, 50, 50, // Rank 7 (Almost promoted!)
-    10, 10, 20, 30, 30, 20, 10, 10, // Rank 6
-    5, 5, 10, 25, 25, 10, 5, 5, // Rank 5
-    0, 0, 0, 20, 20, 0, 0, 0, // Rank 4
-    5, -5, -10, 0, 0, -10, -5, 5, // Rank 3
-    5, 10, 10, -20, -20, 10, 10, 5, // Rank 2 (Defending the King)
-    0, 0, 0, 0, 0, 0, 0, 0, // Rank 1
+    0, 0, 0, 0, 0, 0, 0, 0, // Rank 8 (Promotion)
 ];
 
-// Black Pawn PST (Flipped version of White)
-const BLACK_PAWN_PST: [i32; 64] = [
-    0, 0, 0, 0, 0, 0, 0, 0, // Rank 1
-    5, 10, 10, -20, -20, 10, 10, 5, // Rank 2
-    5, -5, -10, 0, 0, -10, -5, 5, // Rank 3
-    0, 0, 0, 20, 20, 0, 0, 0, // Rank 4
-    5, 5, 10, 25, 25, 10, 5, 5, // Rank 5
-    10, 10, 20, 30, 30, 20, 10, 10, // Rank 6
-    50, 50, 50, 50, 50, 50, 50, 50, // Rank 7
-    0, 0, 0, 0, 0, 0, 0, 0, // Rank 8
-];
+const BLACK_PAWN_PST: [i32; 64] = flip_vertical(WHITE_PAWN_PST);
 
-// White Knight PST (Index 0 = a8)
 const WHITE_KNIGHT_PST: [i32; 64] = [
-    -30, -15, -10, -10, -10, -10, -15, -30, // Rank 8
-    -15, 0, 0, 5, 5, 0, 0, -15, // Rank 7
-    -10, 5, 10, 15, 15, 10, 5, -10, // Rank 6
-    -10, 10, 15, 20, 20, 15, 10, -10, // Rank 5
-    -10, 5, 15, 20, 20, 15, 5, -10, // Rank 4
-    -10, 0, 10, 15, 15, 10, 0, -10, // Rank 3
-    -15, -5, 0, 0, 0, 0, -5, -15, // Rank 2
     -30, -15, -10, -10, -10, -10, -15, -30, // Rank 1
+    -15, -5, 0, 0, 0, 0, -5, -15, // Rank 2
+    -10, 0, 10, 15, 15, 10, 0, -10, // Rank 3
+    -10, 5, 15, 20, 20, 15, 5, -10, // Rank 4
+    -10, 10, 15, 20, 20, 15, 10, -10, // Rank 5
+    -10, 5, 10, 15, 15, 10, 5, -10, // Rank 6
+    -15, 0, 0, 5, 5, 0, 0, -15, // Rank 7
+    -30, -15, -10, -10, -10, -10, -15, -30, // Rank 8
 ];
 
-// Black Knight PST (Vertical Flip)
-const BLACK_KNIGHT_PST: [i32; 64] = [
-    -30, -15, -10, -10, -10, -10, -15, -30, -15, -5, 0, 0, 0, 0, -5, -15, -10, 0, 10, 15, 15, 10,
-    0, -10, -10, 5, 15, 20, 20, 15, 5, -10, -10, 10, 15, 20, 20, 15, 10, -10, -10, 5, 10, 15, 15,
-    10, 5, -10, -15, 0, 0, 5, 5, 0, 0, -15, -30, -15, -10, -10, -10, -10, -15, -30,
-];
+const BLACK_KNIGHT_PST: [i32; 64] = flip_vertical(WHITE_KNIGHT_PST);
 
-// White Bishop (Index 0 = a8)
 const WHITE_BISHOP_PST: [i32; 64] = [
-    -10, -10, -10, -10, -10, -10, -10, -10, -10, 5, 0, 0, 0, 0, 5, -10, -10, 0, 5, 10, 10, 5, 0,
-    -10, -10, 5, 10, 15, 15, 10, 5, -10, -10, 0, 10, 15, 15, 10, 0, -10, -10, 5, 5, 10, 10, 5, 5,
-    -10, -10, 0, 0, 0, 0, 0, 0, -10, -10, -10, -10, -10, -10, -10, -10, -10,
-];
-
-const BLACK_BISHOP_PST: [i32; 64] = [
-    -10, -10, -10, -10, -10, -10, -10, -10, // Rank 8 (Home)
+    -10, -10, -10, -10, -10, -10, -10, -10, // Rank 1
+    -10, 5, 0, 0, 0, 0, 5, -10, // Rank 2 (Fianchetto b2/g2)
+    -10, 5, 5, 10, 10, 5, 5, -10, // Rank 3
+    -10, 0, 10, 15, 15, 10, 0, -10, // Rank 4
+    -10, 5, 10, 15, 15, 10, 5, -10, // Rank 5
+    -10, 0, 5, 10, 10, 5, 0, -10, // Rank 6
     -10, 0, 0, 0, 0, 0, 0, -10, // Rank 7
-    -10, 5, 5, 10, 10, 5, 5, -10, // Rank 6
-    -10, 0, 10, 15, 15, 10, 0, -10, // Rank 5
-    -10, 5, 10, 15, 15, 10, 5, -10, // Rank 4
-    -10, 0, 5, 10, 10, 5, 0, -10, // Rank 3
-    -10, 5, 0, 0, 0, 0, 5, -10, // Rank 2
-    -10, -10, -10, -10, -10, -10, -10, -10, // Rank 1 (Enemy)
+    -10, -10, -10, -10, -10, -10, -10, -10, // Rank 8
 ];
 
-// Piece-square table for rook
+const BLACK_BISHOP_PST: [i32; 64] = flip_vertical(WHITE_BISHOP_PST);
+
 const WHITE_ROOK_PST: [i32; 64] = [
-    0, 0, 0, 5, 5, 0, 0, 0, 10, 15, 15, 15, 15, 15, 15, 10, // Reward for 7th rank!
-    -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0,
-    0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5, 0, 0, 0, 5, 5, 0, 0, 0, // Centralize on start
+    0, 0, 0, 5, 5, 0, 0, 0, // Rank 1 (Centralize on d1/e1)
+    -5, 0, 0, 0, 0, 0, 0, -5, // Rank 2
+    -5, 0, 0, 0, 0, 0, 0, -5, // Rank 3
+    -5, 0, 0, 0, 0, 0, 0, -5, // Rank 4
+    -5, 0, 0, 0, 0, 0, 0, -5, // Rank 5
+    -5, 0, 0, 0, 0, 0, 0, -5, // Rank 6
+    10, 15, 15, 15, 15, 15, 15, 10, // Rank 7 (Reward for 7th rank!)
+    0, 0, 0, 5, 5, 0, 0, 0, // Rank 8
 ];
 
-const BLACK_ROOK_PST: [i32; 64] = [
-    0, 0, 0, 5, 5, 0, 0, 0, // Rank 8 (Home)
-    -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0,
-    0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5, 10, 15, 15, 15, 15, 15, 15,
-    10, // Rank 2 (Attacking White pawns)
-    0, 0, 0, 5, 5, 0, 0, 0, // Rank 1
-];
+const BLACK_ROOK_PST: [i32; 64] = flip_vertical(WHITE_ROOK_PST);
 
-//Piece-square table for queen
 const WHITE_QUEEN_PST: [i32; 64] = [
-    -20, -10, -10, -5, -5, -10, -10, -20, -10, 0, 5, 0, 0, 0, 0, -10, -10, 5, 5, 5, 5, 5, 0, -10,
-    -5, 0, 5, 5, 5, 5, 0, -5, 0, 0, 5, 5, 5, 5, 0, -5, -10, 0, 5, 5, 5, 5, 0, -10, -10, 0, 0, 0, 0,
-    0, 0, -10, -20, -10, -10, -5, -5, -10, -10, -20,
-];
-
-const BLACK_QUEEN_PST: [i32; 64] = [
+    -20, -10, -10, -5, -5, -10, -10, -20, // Rank 1
+    -10, 0, 5, 0, 0, 0, 0, -10, // Rank 2
+    -10, 5, 5, 5, 5, 5, 0, -10, // Rank 3
+    0, 0, 5, 5, 5, 5, 0, -5, // Rank 4
+    -5, 0, 5, 5, 5, 5, 0, -5, // Rank 5
+    -10, 0, 5, 5, 5, 5, 0, -10, // Rank 6
+    -10, 0, 0, 0, 0, 0, 0, -10, // Rank 7
     -20, -10, -10, -5, -5, -10, -10, -20, // Rank 8
-    -10, 0, 0, 0, 0, 0, 0, -10, -10, 0, 5, 5, 5, 5, 0, -10, 0, 0, 5, 5, 5, 5, 0, -5, -5, 0, 5, 5,
-    5, 5, 0, -5, -10, 5, 5, 5, 5, 5, 0, -10, -10, 0, 5, 0, 0, 0, 0, -10, -20, -10, -10, -5, -5,
-    -10, -10, -20, // Rank 1
 ];
 
-//Piece-square table for king
+const BLACK_QUEEN_PST: [i32; 64] = flip_vertical(WHITE_QUEEN_PST);
+
 const WHITE_KING_MIDDLEGAME_PST: [i32; 64] = [
-    -30, -40, -40, -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40, -40, -30, -30, -40, -40,
-    -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40, -40, -30, -20, -30, -30, -40, -40, -30,
-    -30, -20, -10, -20, -20, -20, -20, -20, -20, -10, 10, 10, -5, -10, -10, -5, 10, 10, 20, 30, 10,
-    0, 0, 10, 30, 20, // Values are lower (max 30)
+    20, 30, 10, 0, 0, 10, 30, 20, // Rank 1 (Safe castled home)
+    10, 10, -5, -10, -10, -5, 10, 10, // Rank 2
+    -10, -20, -20, -20, -20, -20, -20, -10, // Rank 3
+    -20, -30, -30, -40, -40, -30, -30, -20, // Rank 4
+    -30, -40, -40, -50, -50, -40, -40, -30, // Rank 5
+    -30, -40, -40, -50, -50, -40, -40, -30, // Rank 6
+    -30, -40, -40, -50, -50, -40, -40, -30, // Rank 7
+    -30, -40, -40, -50, -50, -40, -40, -30, // Rank 8 (Danger zone)
 ];
 
-const BLACK_KING_MIDDLEGAME_PST: [i32; 64] = [
-    20, 30, 10, 0, 0, 10, 30, 20, // Rank 8 (Safe Home)
-    10, 10, -5, -10, -10, -5, 10, 10, // Rank 7
-    -10, -20, -20, -20, -20, -20, -20, -10, -20, -30, -30, -40, -40, -30, -30, -20, -30, -40, -40,
-    -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40,
-    -40, -30, -30, -40, -40, -50, -50, -40, -40, -30, // Rank 1 (Danger Zone)
-];
+const BLACK_KING_MIDDLEGAME_PST: [i32; 64] = flip_vertical(WHITE_KING_MIDDLEGAME_PST);
 
 const WHITE_KING_ENDGAME_PST: [i32; 64] = [
-    -50, -40, -30, -20, -20, -30, -40, -50, -30, -20, -10, 0, 0, -10, -20, -30, -30, -10, 20, 30,
-    30, 20, -10, -30, -30, -10, 30, 40, 40, 30, -10, -30, -30, -10, 30, 40, 40, 30, -10, -30, -30,
-    -10, 20, 30, 30, 20, -10, -30, -30, -30, 0, 0, 0, 0, -30, -30, -50, -30, -30, -30, -30, -30,
-    -30, -50,
+    -50, -30, -30, -30, -30, -30, -30, -50, // Rank 1
+    -30, -30, 0, 0, 0, 0, -30, -30, // Rank 2
+    -30, -10, 20, 30, 30, 20, -10, -30, // Rank 3
+    -30, -10, 30, 40, 40, 30, -10, -30, // Rank 4
+    -30, -10, 30, 40, 40, 30, -10, -30, // Rank 5
+    -30, -10, 20, 30, 30, 20, -10, -30, // Rank 6
+    -30, -20, -10, 0, 0, -10, -20, -30, // Rank 7
+    -50, -40, -30, -20, -20, -30, -40, -50, // Rank 8
 ];
 
-const BLACK_KING_ENDGAME_PST: [i32; 64] = [
-    -50, -30, -30, -30, -30, -30, -30, -50, -30, -30, 0, 0, 0, 0, -30, -30, -30, -10, 20, 30, 30,
-    20, -10, -30, -30, -10, 30, 40, 40, 30, -10, -30, -30, -10, 30, 40, 40, 30, -10, -30, -30, -10,
-    20, 30, 30, 20, -10, -30, -30, -20, -10, 0, 0, -10, -20, -30, -50, -40, -30, -20, -20, -30,
-    -40, -50,
-];
+const BLACK_KING_ENDGAME_PST: [i32; 64] = flip_vertical(WHITE_KING_ENDGAME_PST);
 
 pub fn evaluation(board: &Bitboards, color: Color) -> i32 {
     // Decide which side is "friendly" and which is "enemy"
@@ -190,8 +170,8 @@ pub fn evaluation(board: &Bitboards, color: Color) -> i32 {
     let mut friendly_score = 0i32;
     let mut enemy_score = 0i32;
 
-    // pawn, rook, knight, bishop, queen
-    let piece_values: [i32; 5] = [100, 500, 320, 330, 900];
+    // Pawn, Knight, Bishop, Rook, Queen (matches PieceType enum order)
+    let piece_values: [i32; 5] = [100, 320, 330, 500, 900];
     for i in 0..piece_values.len() {
         let friendly_pieces = Bitboards::count_pieces(board.boards[friendly_idx][i]);
         let enemy_pieces = Bitboards::count_pieces(board.boards[enemy_idx][i]);
@@ -259,14 +239,14 @@ pub fn evaluation(board: &Bitboards, color: Color) -> i32 {
         Bitboards::return_squares(board.boards[friendly_idx][piece_type_index(PieceType::Pawn)])
     {
         dev_bonus += center_pawns(sq);
-        dev_bonus += pawn_development(sq, color);
-        dev_bonus += early_flank_pawn_penalty(sq, enemy_color)
+        dev_bonus += pawn_development(sq, friendly_color);
+        dev_bonus += early_flank_pawn_penalty(sq, friendly_color);
     }
     for sq in Bitboards::return_squares(board.boards[enemy_idx][piece_type_index(PieceType::Pawn)])
     {
         dev_bonus -= center_pawns(sq);
         dev_bonus -= pawn_development(sq, enemy_color);
-        dev_bonus -= early_flank_pawn_penalty(sq, enemy_color)
+        dev_bonus -= early_flank_pawn_penalty(sq, enemy_color);
     }
     for sq in
         Bitboards::return_squares(board.boards[enemy_idx][piece_type_index(PieceType::Knight)])
@@ -281,11 +261,11 @@ pub fn evaluation(board: &Bitboards, color: Color) -> i32 {
     for sq in
         Bitboards::return_squares(board.boards[friendly_idx][piece_type_index(PieceType::King)])
     {
-        dev_bonus += castle_bonus(sq, color) * 2;
+        dev_bonus += castle_bonus(sq, friendly_color);
     }
     for sq in Bitboards::return_squares(board.boards[enemy_idx][piece_type_index(PieceType::King)])
     {
-        dev_bonus -= castle_bonus(sq, enemy_color) * 2;
+        dev_bonus -= castle_bonus(sq, enemy_color);
     }
     // println!("{}", dev_bonus);
     /* FINAL SCORE */
@@ -342,21 +322,16 @@ fn pawn_development(square: u8, color: Color) -> i32 {
 fn early_flank_pawn_penalty(square: u8, color: Color) -> i32 {
     let file = square % 8;
     let rank = square / 8;
+    let is_flank_file = matches!(file, 0 | 1 | 6 | 7);
+    if !is_flank_file {
+        return 0;
+    }
     match color {
-        Color::White => {
-            if (file == 6 || file == 7) && rank <= 3 {
-                -15
-            } else {
-                0
-            }
-        }
-        Color::Black => {
-            if (file == 1 || file == 0) && rank >= 4 {
-                -15
-            } else {
-                0
-            }
-        }
+        // Penalize flank pawns pushed early onto rank 3 or 4 (do not penalize unmoved rank 2)
+        Color::White if rank == 2 || rank == 3 => -15,
+        // Penalize flank pawns pushed early onto rank 6 or 5 (do not penalize unmoved rank 7)
+        Color::Black if rank == 5 || rank == 4 => -15,
+        _ => 0,
     }
 }
 
@@ -365,22 +340,17 @@ fn knight_penalty(sq: u8) -> i32 {
 }
 
 fn castle_bonus(sq: u8, color: Color) -> i32 {
-    if color == Color::White {
-        if sq == 2 {
-            40
-        } else if sq == 6 {
-            50
-        } else {
-            0
-        }
-    } else {
-        if sq == 62 {
-            40
-        } else if sq == 58 {
-            50
-        } else {
-            0
-        }
+    match color {
+        Color::White => match sq {
+            6 => 50, // Kingside (O-O: g1)
+            2 => 40, // Queenside (O-O-O: c1)
+            _ => 0,
+        },
+        Color::Black => match sq {
+            62 => 50, // Kingside (O-O: g8)
+            58 => 40, // Queenside (O-O-O: c8)
+            _ => 0,
+        },
     }
 }
 
