@@ -251,20 +251,40 @@ fn test_opening_book_keys_legality_and_zero_weight_safety() {
     assert_eq!(Move::move_to_uci(&mv), "e4d5");
     assert!(mv.is_capture);
 
-    // Real book.json integration check (startpos and after 1. e2e4)
-    let raw = std::fs::read_to_string("src/opening_book/book.json").unwrap();
-    let real_book: HashMap<String, HashMap<String, MoveEntry>> =
-        serde_json::from_str(&raw).unwrap();
+    // JSON schema deserialization & 4-field FEN lookup check (startpos and after 1. e2e4)
+    let sample_json = r#"{
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -": {
+            "e2e4": { "count": 100, "piece": "P" }
+        },
+        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3": {
+            "c7c5": { "count": 80, "piece": "P" }
+        }
+    }"#;
+    let parsed_book: HashMap<String, HashMap<String, MoveEntry>> =
+        serde_json::from_str(sample_json).unwrap();
     let (start_board, start_color) = parse_full_fen(start_fen).unwrap();
-    let start_book_mv = book::opening(&real_book, start_fen, &start_board, start_color)
-        .expect("startpos should exist in migrated book.json");
+    let start_book_mv = book::opening(&parsed_book, start_fen, &start_board, start_color)
+        .expect("startpos should resolve from JSON book");
     assert!(generate_legal_moves(&start_board, start_color).contains(&start_book_mv));
 
     let after_e4_fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
     let (e4_board, e4_color) = parse_full_fen(after_e4_fen).unwrap();
-    let e4_book_mv = book::opening(&real_book, after_e4_fen, &e4_board, e4_color)
-        .expect("1. e4 position with ep square e3 should exist in migrated book.json");
+    let e4_book_mv = book::opening(&parsed_book, after_e4_fen, &e4_board, e4_color)
+        .expect("1. e4 position with ep square e3 should resolve from JSON book");
     assert!(generate_legal_moves(&e4_board, e4_color).contains(&e4_book_mv));
+
+    // Optional integration check when local book.json has been generated via scripts/make_book.py
+    if let Ok(raw) = std::fs::read_to_string("src/opening_book/book.json") {
+        let real_book: HashMap<String, HashMap<String, MoveEntry>> =
+            serde_json::from_str(&raw).unwrap();
+        let local_start_mv = book::opening(&real_book, start_fen, &start_board, start_color)
+            .expect("startpos should exist in generated book.json");
+        assert!(generate_legal_moves(&start_board, start_color).contains(&local_start_mv));
+
+        let local_e4_mv = book::opening(&real_book, after_e4_fen, &e4_board, e4_color)
+            .expect("1. e4 position with ep square e3 should exist in generated book.json");
+        assert!(generate_legal_moves(&e4_board, e4_color).contains(&local_e4_mv));
+    }
 }
 
 #[test]

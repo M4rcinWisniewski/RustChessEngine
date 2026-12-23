@@ -1,5 +1,8 @@
 ### Script to generate opening book
-### Run ./.venv/bin/python ./scripts/make_book.py to create opening book
+### Setup & run:
+###   python3 -m venv .venv
+###   ./.venv/bin/pip install -r requirements.txt
+###   ./.venv/bin/python ./scripts/make_book.py
 ### The JSON file will be created in ./src/opening_book directory
 ### After that the engine will be able to look up first moves from there
 ### instead of evaluating position and choosing move on their own
@@ -61,7 +64,7 @@ def build_book():
                             break
 
                         # Include piece placement, side to move, castling rights, and en passant square
-                        fen = " ".join(board.fen().split(" ")[:4])
+                        fen = " ".join(board.fen(en_passant="fen").split(" ")[:4])
                         uci = move.uci()
                         piece_type = board.piece_type_at(move.from_square)
                         piece_symbol = PIECE_SYMBOLS.get(piece_type, "P")
