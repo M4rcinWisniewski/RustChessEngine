@@ -9,7 +9,6 @@ import json
 import requests
 import zstandard as zstd
 import chess.pgn
-import chess.polyglot
 import io
 import os
 
@@ -49,16 +48,20 @@ def build_book():
                 if game is None:
                     break
 
-                white_elo = int(game.headers.get("WhiteElo", 0))
-                black_elo = int(game.headers.get("BlackElo", 0))
+                try:
+                    white_elo = int(game.headers.get("WhiteElo", 0))
+                    black_elo = int(game.headers.get("BlackElo", 0))
+                except ValueError:
+                    continue
 
-                if white_elo >= MIN_ELO or black_elo >= MIN_ELO:
+                if white_elo >= MIN_ELO and black_elo >= MIN_ELO:
                     board = game.board()
                     for move in game.mainline_moves():
                         if board.fullmove_number > 15:
                             break
 
-                        fen = board.fen().split(" ")[0]  # position only, no clocks
+                        # Include piece placement, side to move, castling rights, and en passant square
+                        fen = " ".join(board.fen().split(" ")[:4])
                         uci = move.uci()
                         piece_type = board.piece_type_at(move.from_square)
                         piece_symbol = PIECE_SYMBOLS.get(piece_type, "P")

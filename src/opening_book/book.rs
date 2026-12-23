@@ -1,46 +1,40 @@
-use crate::engine::board::PieceType;
+use crate::engine::board::{Bitboards, Color};
+use crate::engine::make_move;
 use crate::engine::movegen::Move;
 use serde::Deserialize;
 use std::collections::HashMap;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct MoveEntry {
     pub count: u32,
-    pub piece: String, // We'll convert this to PieceType
+    pub piece: String,
 }
 
-fn piece_from_str(s: &str) -> PieceType {
-    match s {
-        "P" | "p" => PieceType::Pawn,
-        "N" | "n" => PieceType::Knight,
-        "B" | "b" => PieceType::Bishop,
-        "R" | "r" => PieceType::Rook,
-        "Q" | "q" => PieceType::Queen,
-        "K" | "k" => PieceType::King,
-        _ => panic!("Invalid piece symbol: {}", s),
-    }
+/// Normalizes a FEN string into the 4-field opening-book key:
+/// `<piece_placement> <side_to_move> <castling_rights> <en_passant_square>`.
+pub fn book_key(fen: &str) -> String {
+    fen.split_whitespace().take(4).collect::<Vec<_>>().join(" ")
 }
 
-// I know there is probably better way, but i like the simplest
-// This is used for calculating length of kings move (either one normal move, or two, castle)
-fn absolute_subtruct(a: u8, b: u8) -> u8 {
-    if a > b {
-        return a - b;
-    }
-    b - a
-}
-
-// Select a move from the opening book randomly, weighted by count
+/// Selects a UCI move from the opening book randomly, weighted by `count`.
+/// Returns `None` if the position is absent or all weights are `0`.
 pub fn get_uci_move(
     book: &HashMap<String, HashMap<String, MoveEntry>>,
     fen: &str,
 ) -> Option<String> {
-    if let Some(moves) = book.get(fen) {
+    let key = book_key(fen);
+    if let Some(moves) = book.get(&key) {
         let total: u32 = moves.values().map(|entry| entry.count).sum();
+        if total == 0 {
+            return None;
+        }
         let mut rng = rand::rng();
         let mut r = rand::Rng::random_range(&mut rng, 0..total);
 
         for (mv, entry) in moves {
+            if entry.count == 0 {
+                continue;
+            }
             if r < entry.count {
                 return Some(mv.clone());
             }
@@ -50,34 +44,43 @@ pub fn get_uci_move(
     None
 }
 
-// Convert UCI string from opening book into a Move struct
-pub fn opening(book: &HashMap<String, HashMap<String, MoveEntry>>, fen: &str) -> Option<Move> {
-    let uci = get_uci_move(book, fen)?;
+/// Selects a weighted-random opening book move that is verified legal on `board` for `color`,
+/// returning the exact [`Move`] (with accurate capture, castling, and promotion metadata).
+pub fn opening(
+    book: &HashMap<String, HashMap<String, MoveEntry>>,
+    fen: &str,
+    board: &Bitboards,
+    color: Color,
+) -> Option<Move> {
+    let key = book_key(fen);
+    let book_moves = book.get(&key)?;
+    let legal_moves = make_move::generate_legal_moves(board, color);
 
-    assert!(uci.len() >= 4, "UCI move string too short");
-    let (from_uci, to_uci) = uci.split_at(2);
+    let candidates: Vec<(Move, u32)> = legal_moves
+        .into_iter()
+        .filter_map(|mv| {
+            let uci = Move::move_to_uci(&mv);
+            let entry = book_moves.get(&uci)?;
+            if entry.count > 0 {
+                Some((mv, entry.count))
+            } else {
+                None
+            }
+        })
+        .collect();
 
-    let from_file = (from_uci.chars().nth(0).unwrap() as u8) - b'a';
-    let from_rank = (from_uci.chars().nth(1).unwrap() as u8) - b'1';
-    let to_file = (to_uci.chars().nth(0).unwrap() as u8) - b'a';
-    let to_rank = (to_uci.chars().nth(1).unwrap() as u8) - b'1';
-
-    let from = from_rank * 8 + from_file;
-    let to = to_rank * 8 + to_file;
-
-    // Get the piece type directly from the MoveEntry
-    let piece_entry = &book.get(fen).unwrap()[&uci];
-    let piece = piece_from_str(&piece_entry.piece);
-    let mut castling: bool = false;
-    if piece == PieceType::King && absolute_subtruct(from, to) == 2 {
-        castling = true;
+    let total: u32 = candidates.iter().map(|(_, count)| *count).sum();
+    if total == 0 {
+        return None;
     }
-    Some(Move {
-        from,
-        to,
-        piece,
-        promotion_rights: uci.len() == 5, // if promotion indicated, e.g. "e7e8q"
-        is_castling: castling,            // can implement castling detection if needed
-        is_capture: false,                // can implement capture detection if needed
-    })
+
+    let mut rng = rand::rng();
+    let mut r = rand::Rng::random_range(&mut rng, 0..total);
+    for (mv, count) in candidates {
+        if r < count {
+            return Some(mv);
+        }
+        r -= count;
+    }
+    None
 }
