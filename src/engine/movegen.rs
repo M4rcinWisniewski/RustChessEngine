@@ -33,7 +33,7 @@ const FILE_H: u64 = 0x8080808080808080;
 
 /// Represents a single chess move with all necessary metadata for 
 /// making/unmaking and move ordering.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Move {
     /// The starting square index (0-63).
     pub from: u8,
@@ -44,8 +44,8 @@ pub struct Move {
     /// The type of piece that is performing the move.
     pub piece: PieceType,
     
-    /// Indicates if this move results in a pawn promotion.
-    pub promotion_rights: bool,
+    /// Target piece type if this move results in a pawn promotion (`Q`, `R`, `B`, or `N`).
+    pub promotion: Option<PieceType>,
     
     /// Set to `true` if the move is a King-side or Queen-side castle.
     pub is_castling: bool,
@@ -97,8 +97,8 @@ impl Move {
     fn get_piece_value(piece: PieceType) -> i32 {
         match piece {
             PieceType::Pawn => 100,
-            PieceType::Knight => 300,
-            PieceType::Bishop => 300,
+            PieceType::Knight => 320,
+            PieceType::Bishop => 330,
             PieceType::Rook => 500,
             PieceType::Queen => 900,
             PieceType::King => 10000,
@@ -185,13 +185,16 @@ impl Move {
                 
                 if m.is_capture {
                     // Try to figure out what piece was captured at m.to
-                    let victim_value = Self::get_captured_piece_value(boards, m.to, oposite_color);
+                    let mut victim_value = Self::get_captured_piece_value(boards, m.to, oposite_color);
+                    if victim_value == 0 && m.piece == PieceType::Pawn && boards.en_passant_square == Some(m.to) {
+                        victim_value = Self::get_piece_value(PieceType::Pawn);
+                    }
                     let attacker_value = Self::get_piece_value(m.piece);
                     score += victim_value * 10 - attacker_value; // Prefer QxP over PxQ
                 }
                 
-                if m.promotion_rights {
-                    score += 800;
+                if let Some(promo_piece) = m.promotion {
+                    score += Self::get_piece_value(promo_piece) - Self::get_piece_value(PieceType::Pawn);
                 }
                 
                 // Prefer center squares
@@ -338,7 +341,7 @@ impl Move {
 
             moves |= (knight & !(FILE_G | FILE_H))    >> 6;  // ↓1 →2
         }
-        Self::moves_from_bitboard(sq, PieceType::Knight, moves, false, false, opponent_pieces)
+        Self::moves_from_bitboard(sq, PieceType::Knight, moves, false, false, opponent_pieces, None)
     }
 
 
@@ -363,6 +366,15 @@ impl Move {
     /// # TO DO
     /// Refactor this function to improve its **readability** 
     fn castling(king_sq: u8, rook_sq: u8, color: Color, board: &Bitboards) -> Vec<Move>{
+        let friendly_rooks = board.boards[color as usize][PieceType::Rook as usize];
+        if rook_sq >= 64 || (friendly_rooks & (1u64 << rook_sq)) == 0 {
+            return Vec::new();
+        }
+        let friendly_kings = board.boards[color as usize][PieceType::King as usize];
+        if king_sq >= 64 || (friendly_kings & (1u64 << king_sq)) == 0 {
+            return Vec::new();
+        }
+
         let king = 1u64 << king_sq;
         let mut moves = 0u64;
         let my_pieces: u64 = Self::get_own_pieces(board, color);
@@ -421,7 +433,7 @@ impl Move {
             }
         }
         //from_sq is a kings position before move as castling is kings move that involves a rook
-        Self::moves_from_bitboard(king_sq, PieceType::King, moves, false, true, opponent_pieces)
+        Self::moves_from_bitboard(king_sq, PieceType::King, moves, false, true, opponent_pieces, None)
 
     }
     /// Generates all pseudo-legal moves for the King at a given square.
@@ -470,7 +482,7 @@ impl Move {
 
 
         // Add normal king moves
-        all_moves.extend(Self::moves_from_bitboard(sq, PieceType::King, moves, false, false, opponent_pieces));
+        all_moves.extend(Self::moves_from_bitboard(sq, PieceType::King, moves, false, false, opponent_pieces, None));
 
         // Add castling moves separately
         if color == Color::White && sq == 4 {
@@ -512,80 +524,75 @@ impl Move {
     /// * **Promotion:** Sets the `promotion_rights` flag if the pawn is currently 
     ///   on the 7th rank (White) or 2nd rank (Black).
     fn pawn_moves(sq: u8, color: Color, board: &Bitboards) -> Vec<Move> {
-        //Make a bitboard representing all the pieces in the board
         let all_pieces: u64 = Self::get_own_pieces(board, color);
         let opponent_pieces = Self::get_opponent_pieces(board, color);
+        let all_pieces_combined = all_pieces | opponent_pieces;
 
         let pawn = 1u64 << sq;
         let mut moves = 0u64;
-        let promotion: bool;
 
+        // Squares diagonally attacked by the pawn (used for both regular and en passant captures)
+        let pawn_attacks = if color == Color::White {
+            ((pawn & !FILE_H) << 9) | ((pawn & !FILE_A) << 7)
+        } else {
+            ((pawn & !FILE_A) >> 9) | ((pawn & !FILE_H) >> 7)
+        };
 
         if color == Color::White {
-            let all_pieces_combined = all_pieces | opponent_pieces;
             if !Self::is_square_occupied(all_pieces_combined, sq, 8) {
-                moves |= pawn << 8;  // FIXED: Left shift to move UP
-                // FIXED: White pawns start on rank 2 (squares 8-15)
+                moves |= pawn << 8;
                 if !Self::is_square_occupied(all_pieces_combined, sq, 16)
-                    && sq >= 8 && sq <= 15 {  // FIXED: Rank 2, not rank 8
-                    moves |= pawn << 16;  // FIXED: Left shift for two squares up
+                    && (8..=15).contains(&sq)
+                {
+                    moves |= pawn << 16;
                 }
             }
-            // Diagonal captures (these look correct)
-            if Self::is_square_occupied(opponent_pieces, sq, 9) {
-                moves |= (pawn & !FILE_H) << 9;
-            }
-            if Self::is_square_occupied(opponent_pieces, sq, 7) {
-                moves |= (pawn & !FILE_A) << 7;
-            }
-        }    else if color == Color::Black {
-            let all_pieces_combined = all_pieces | opponent_pieces; // Combine both colors
+            moves |= pawn_attacks & opponent_pieces;
+        } else {
             if !Self::is_square_occupied(all_pieces_combined, sq, -8) {
                 moves |= pawn >> 8;
                 if !Self::is_square_occupied(all_pieces_combined, sq, -16)
-                    && sq > 47 && sq < 56 {
+                    && (48..=55).contains(&sq)
+                {
                     moves |= pawn >> 16;
                 }
             }
-            if Self::is_square_occupied(opponent_pieces, sq, -9) {
-                moves |= (pawn & !FILE_A) >> 9; // Takes on diagonal to the east
-            }
-            if Self::is_square_occupied(opponent_pieces, sq, -7) {
-                moves |= (pawn & !FILE_H) >> 7; //Takes on diagonal to the west
-            }
-
+            moves |= pawn_attacks & opponent_pieces;
         }
 
-
-
+        // En passant: pawn must diagonally attack a valid, empty ep_square with an enemy pawn behind it
+        let mut ep_capture_square = None;
         if let Some(ep_square) = board.en_passant_square {
-            let sq_i = sq as i16;
-            let ep_i = ep_square as i16;
-
-            if (ep_i - sq_i).abs() == 1 {
-                let ep_capture_square = if color == Color::White {
-                    ep_square - 8
-                } else {
-                    ep_square + 8
-                };
-                if ep_capture_square < 64 {
-                    moves |= 1u64 << ep_capture_square;
+            let (valid_ep_rank, opponent_color, captured_pawn_sq) = match color {
+                Color::White => ((40..=47).contains(&ep_square), Color::Black, ep_square.wrapping_sub(8)),
+                Color::Black => ((16..=23).contains(&ep_square), Color::White, ep_square.wrapping_add(8)),
+            };
+            if valid_ep_rank {
+                let ep_bit = 1u64 << ep_square;
+                let opponent_pawns = board.boards[opponent_color as usize][PieceType::Pawn as usize];
+                if (pawn_attacks & ep_bit) != 0
+                    && (all_pieces_combined & ep_bit) == 0
+                    && (opponent_pawns & (1u64 << captured_pawn_sq)) != 0
+                {
+                    moves |= ep_bit;
+                    ep_capture_square = Some(ep_square);
                 }
             }
         }
 
+        let promotion = (color == Color::White && (48..=55).contains(&sq))
+            || (color == Color::Black && (8..=15).contains(&sq));
 
-
-        if  (color == Color::White && sq >= 48 && sq <= 55) ||
-            (color == Color::Black && sq >= 8 && sq <= 15) {
-                promotion = true;
-            } else {
-                promotion = false;
-            }
-
-        Self::moves_from_bitboard(sq, PieceType::Pawn, moves, promotion, false, opponent_pieces)
+        Self::moves_from_bitboard(
+            sq,
+            PieceType::Pawn,
+            moves,
+            promotion,
+            false,
+            opponent_pieces,
+            ep_capture_square,
+        )
     }
-
 
 
     /// Generates sliding moves for a Rook along ranks and files.
@@ -657,7 +664,7 @@ impl Move {
             next_sq -= 1;
         }
 
-        Self::moves_from_bitboard(sq, PieceType::Rook, moves, false, false, opponent_pieces)
+        Self::moves_from_bitboard(sq, PieceType::Rook, moves, false, false, opponent_pieces, None)
     }
 
 
@@ -741,7 +748,7 @@ impl Move {
             if pos < 9 { break; }
         }
 
-        Self::moves_from_bitboard(sq, PieceType::Bishop, moves, false, false, opponent_pieces)
+        Self::moves_from_bitboard(sq, PieceType::Bishop, moves, false, false, opponent_pieces, None)
     }
 
 
@@ -778,23 +785,30 @@ impl Move {
     /// # Examples
     /// "a1" -> 0
     /// "h8" -> 63
-    fn move_coordinates_to_bit(mv: &str) -> u8 {
-        let file = (mv.chars().nth(0).unwrap() as u8) - b'a';
-        let rank = (mv.chars().nth(1).unwrap() as u8) - b'1';
+    fn move_coordinates_to_bit(mv: &str) -> Option<u8> {
+        let bytes = mv.as_bytes();
+        if bytes.len() < 2 {
+            return None;
+        }
+        let file = bytes[0];
+        let rank = bytes[1];
+        if !(b'a'..=b'h').contains(&file) || !(b'1'..=b'8').contains(&rank) {
+            return None;
+        }
 
-        rank * 8 + file
+        Some((rank - b'1') * 8 + (file - b'a'))
     }
 
 
-    /// Parses a UCI-style string (e.g., "e2e4") and returns the corresponding legal Move.
+    /// Parses a UCI-style string (e.g., "e2e4", "a7a8n") and returns the corresponding legal Move.
     ///
     /// This function acts as a safety layer: it converts coordinate strings into internal 
-    /// bit indices, generates all legal moves for the side, and verifies that the 
-    /// requested move is actually valid.
+    /// bit indices, generates all strictly legal moves for the side, and verifies that the 
+    /// requested move (including any promotion piece) is valid and legal.
     ///
     /// # Arguments
     ///
-    /// * `input` - A string slice representing the move in UCI format (e.g., "e2e4").
+    /// * `input` - A string slice representing the move in UCI format (e.g., "e2e4", "e7e8q").
     /// * `board` - The current game state bitboards.
     /// * `color` - The side making the move.
     ///
@@ -802,22 +816,33 @@ impl Move {
     ///
     /// Returns `Some(Move)` if the input corresponds to a valid legal move. 
     /// Returns `None` if the move is illegal or the input is malformed.
-    ///
-    /// # Note on Promotions
-    ///
-    /// Currently, this parser handles standard 4-character moves. Support for 
-    /// 5-character promotion strings (e.g., "a7a8q") is a planned UCI enhancement.
     pub fn uci_user_parser(
         input: &str,
         board: &Bitboards,
         color: Color
     ) -> Option<Move> {
-        let (from_uci, to_uci) = input.split_at(2);
-        let from = Self::move_coordinates_to_bit(from_uci);
-        let to = Self::move_coordinates_to_bit(to_uci);
+        let input = input.trim();
+        if input.len() != 4 && input.len() != 5 {
+            return None;
+        }
+        let from = Self::move_coordinates_to_bit(&input[0..2])?;
+        let to = Self::move_coordinates_to_bit(&input[2..4])?;
+        let requested_promotion = if input.len() == 5 {
+            match input.as_bytes()[4].to_ascii_lowercase() {
+                b'q' => Some(PieceType::Queen),
+                b'r' => Some(PieceType::Rook),
+                b'b' => Some(PieceType::Bishop),
+                b'n' => Some(PieceType::Knight),
+                _ => return None,
+            }
+        } else {
+            None
+        };
 
-        let moves = Self::generate_moves_for_side(color, board);
-        moves.into_iter().find(|m| m.from == from && m.to == to)
+        let moves = make_move::generate_legal_moves(board, color);
+        moves
+            .into_iter()
+            .find(|m| m.from == from && m.to == to && m.promotion == requested_promotion)
     }
 
 
@@ -849,10 +874,10 @@ impl Move {
         format!("{}{}", file_char, rank_char)
     }
 
-    /// Converts a [`Move`] struct into a UCI-standard coordinate string (e.g., "e2e4").
+    /// Converts a [`Move`] struct into a UCI-standard coordinate string (e.g., "e2e4", "a7a8q").
     ///
     /// This function serves as the primary output for the engine's move selection, 
-    /// combining the starting and destination squares into a single string.
+    /// combining the starting and destination squares (plus any promotion suffix) into a single string.
     ///
     /// # Arguments
     ///
@@ -860,16 +885,18 @@ impl Move {
     ///
     /// # Returns
     ///
-    /// Returns a [`String`] like "g1f3". 
-    ///
-    /// # Note on Promotions
-    ///
-    /// This current implementation does not append the promotion piece character 
-    /// (e.g., 'q' for "a7a8q"). This is a targeted enhancement for full UCI compliance.
+    /// Returns a [`String`] like "g1f3" or "a7a8n".
     pub fn move_to_uci(mv: &Move) -> String {
         let from_str = Self::bit_to_uci(mv.from);
         let to_str = Self::bit_to_uci(mv.to);
-        format!("{}{}", from_str, to_str)
+        let promo_suffix = match mv.promotion {
+            Some(PieceType::Queen) => "q",
+            Some(PieceType::Rook) => "r",
+            Some(PieceType::Bishop) => "b",
+            Some(PieceType::Knight) => "n",
+            _ => "",
+        };
+        format!("{}{}{}", from_str, to_str, promo_suffix)
     }
 
 
@@ -884,13 +911,14 @@ impl Move {
     /// * `from_sq` - The starting square index of the piece.
     /// * `piece` - The type of piece being moved.
     /// * `destinations` - A [`u64`] bitboard containing all valid target squares.
-    /// * `promotion_rights` - Flag indicating if these moves result in a promotion.
+    /// * `is_promotion` - Flag indicating if these pawn moves reach the promotion rank.
     /// * `is_castling` - Flag indicating if this is a castling move.
     /// * `opponent_pieces` - Bitboard of all opponent pieces for capture detection.
+    /// * `en_passant_square` - Optional en passant target square for pawn capture detection.
     ///
     /// # Returns
     ///
-    /// Returns a [`Vec<Move>`] containing one struct for every set bit in `destinations`.
+    /// Returns a [`Vec<Move>`] containing one struct (or four promotion structs) for every set bit in `destinations`.
     ///
     /// # Performance Note
     ///
@@ -900,9 +928,10 @@ impl Move {
         from_sq: u8,
         piece: PieceType,
         destinations: u64,
-        promotion_rights: bool,
+        is_promotion: bool,
         is_castling: bool,
-        opponent_pieces: u64,  
+        opponent_pieces: u64,
+        en_passant_square: Option<u8>,
     ) -> Vec<Move> {
         let mut moves_vec = Vec::new();
         let mut bitboard_copy = destinations;
@@ -911,18 +940,35 @@ impl Move {
             let to_square = bitboard_copy.trailing_zeros() as u8;
             bitboard_copy &= bitboard_copy - 1;
 
-            let is_capture = (opponent_pieces >> to_square) & 1 != 0;
+            let is_ep_capture = piece == PieceType::Pawn && en_passant_square == Some(to_square);
+            let is_capture = ((opponent_pieces >> to_square) & 1 != 0) || is_ep_capture;
 
-            let m = Move {
-                from: from_sq,
-                to: to_square,
-                piece,
-                promotion_rights,
-                is_castling,
-                is_capture,
-            };
-
-            moves_vec.push(m);
+            if is_promotion {
+                for promo_piece in [
+                    PieceType::Queen,
+                    PieceType::Rook,
+                    PieceType::Bishop,
+                    PieceType::Knight,
+                ] {
+                    moves_vec.push(Move {
+                        from: from_sq,
+                        to: to_square,
+                        piece,
+                        promotion: Some(promo_piece),
+                        is_castling,
+                        is_capture,
+                    });
+                }
+            } else {
+                moves_vec.push(Move {
+                    from: from_sq,
+                    to: to_square,
+                    piece,
+                    promotion: None,
+                    is_castling,
+                    is_capture,
+                });
+            }
         }
 
         moves_vec

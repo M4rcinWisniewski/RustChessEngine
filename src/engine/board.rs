@@ -37,7 +37,7 @@ pub enum Color {
     Black,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PieceType {
     Pawn,
     Knight,
@@ -61,7 +61,7 @@ impl PieceType {
     }
 }
 
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Bitboards {
     pub boards: [[u64; 6]; 2],
     pub en_passant_square: Option<u8>,
@@ -69,6 +69,8 @@ pub struct Bitboards {
     pub white_queenside: bool,
     pub black_kingside: bool,
     pub black_queenside: bool,
+    pub halfmove_clock: u32,
+    pub fullmove_number: u32,
 }
 
 impl Bitboards {
@@ -80,6 +82,8 @@ impl Bitboards {
             white_queenside: true,
             black_kingside: true,
             black_queenside: true,
+            halfmove_clock: 0,
+            fullmove_number: 1,
         }
     }
 

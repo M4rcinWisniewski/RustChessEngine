@@ -50,6 +50,11 @@
 
 use crate::engine::board::{Bitboards, Color, PieceType};
 use crate::engine::movegen::Move;
+
+const FILE_A: u64 = 0x0101010101010101;
+const FILE_B: u64 = 0x0202020202020202;
+const FILE_G: u64 = 0x4040404040404040;
+const FILE_H: u64 = 0x8080808080808080;
 /// Determines if a specific square is under attack by a given side.
 ///
 /// This is a fundamental utility for move validation, particularly for:
@@ -79,44 +84,96 @@ use crate::engine::movegen::Move;
 ///    heavy, it uses a manual distance check. If the enemy King is exactly one
 ///    square away (calculated via Chebyshev distance), the square is attacked.
 pub fn is_square_attacked(board: &Bitboards, sq: u8, color: Color) -> bool {
+    if !is_valid_square(sq) {
+        return false;
+    }
+
     let enemy_color = match color {
         Color::White => Color::Black,
         Color::Black => Color::White,
     };
-    let piece_types: [PieceType; 5] = [
-        PieceType::Pawn,
-        PieceType::Knight,
-        PieceType::Bishop,
-        PieceType::Rook,
-        PieceType::Queen,
-    ];
+    let enemy_boards = &board.boards[enemy_color as usize];
+    let sq_bit = 1u64 << sq;
 
-    for &piece_type in &piece_types {
-        let bitboard = board.boards[enemy_color as usize][piece_type as usize];
-        let mut pieces = bitboard;
-        while pieces != 0 {
-            let from = pieces.trailing_zeros() as u8;
-            pieces &= pieces - 1;
-            let moves = Move::generate_moves_for_piece(from, piece_type, enemy_color, board);
-            for mv in moves {
-                if mv.to == sq {
+    // 1. Pawn attacks (diagonal only — straight pawn pushes never attack, empty diagonals do)
+    let enemy_pawns = enemy_boards[PieceType::Pawn as usize];
+    let pawn_attacks = match enemy_color {
+        Color::White => ((enemy_pawns & !FILE_H) << 9) | ((enemy_pawns & !FILE_A) << 7),
+        Color::Black => ((enemy_pawns & !FILE_A) >> 9) | ((enemy_pawns & !FILE_H) >> 7),
+    };
+    if (pawn_attacks & sq_bit) != 0 {
+        return true;
+    }
+
+    // 2. Knight attacks
+    let enemy_knights = enemy_boards[PieceType::Knight as usize];
+    let knight_attacks = ((sq_bit & !FILE_H) << 17)
+        | ((sq_bit & !FILE_A) << 15)
+        | ((sq_bit & !(FILE_G | FILE_H)) << 10)
+        | ((sq_bit & !(FILE_A | FILE_B)) << 6)
+        | ((sq_bit & !FILE_A) >> 17)
+        | ((sq_bit & !FILE_H) >> 15)
+        | ((sq_bit & !(FILE_A | FILE_B)) >> 10)
+        | ((sq_bit & !(FILE_G | FILE_H)) >> 6);
+    if (knight_attacks & enemy_knights) != 0 {
+        return true;
+    }
+
+    // 3. King attacks via exact Chebyshev distance max(|rank1 - rank2|, |file1 - file2|) == 1
+    let mut king_bb = enemy_boards[PieceType::King as usize];
+    while king_bb != 0 {
+        let king_sq = king_bb.trailing_zeros() as u8;
+        king_bb &= king_bb - 1;
+        let rank_diff = ((sq / 8) as i8 - (king_sq / 8) as i8).abs();
+        let file_diff = ((sq % 8) as i8 - (king_sq % 8) as i8).abs();
+        if rank_diff.max(file_diff) == 1 {
+            return true;
+        }
+    }
+
+    // 4. Sliding attacks (Rooks, Bishops, Queens)
+    let all_occupied = board.boards[0].iter().fold(0u64, |acc, &b| acc | b)
+        | board.boards[1].iter().fold(0u64, |acc, &b| acc | b);
+    let rank = (sq / 8) as i8;
+    let file = (sq % 8) as i8;
+
+    // Orthogonal rays: Rook or Queen
+    let enemy_orth = enemy_boards[PieceType::Rook as usize] | enemy_boards[PieceType::Queen as usize];
+    if enemy_orth != 0 {
+        for (dr, df) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut r = rank + dr;
+            let mut f = file + df;
+            while (0..8).contains(&r) && (0..8).contains(&f) {
+                let target_bit = 1u64 << (r * 8 + f);
+                if (enemy_orth & target_bit) != 0 {
                     return true;
                 }
+                if (all_occupied & target_bit) != 0 {
+                    break;
+                }
+                r += dr;
+                f += df;
             }
         }
     }
 
-    // Checking kings seperatly to make castling logic work
-    let king_bitboard = board.boards[enemy_color as usize][PieceType::King as usize];
-    if king_bitboard != 0 {
-        let king_sq = king_bitboard.trailing_zeros() as u8;
-        let distance = (sq as i8 - king_sq as i8)
-            .abs()
-            .max((sq % 8) as i8 - (king_sq % 8) as i8)
-            .abs();
-        if distance == 1 {
-            // King attacks 1 square away
-            return true;
+    // Diagonal rays: Bishop or Queen
+    let enemy_diag = enemy_boards[PieceType::Bishop as usize] | enemy_boards[PieceType::Queen as usize];
+    if enemy_diag != 0 {
+        for (dr, df) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+            let mut r = rank + dr;
+            let mut f = file + df;
+            while (0..8).contains(&r) && (0..8).contains(&f) {
+                let target_bit = 1u64 << (r * 8 + f);
+                if (enemy_diag & target_bit) != 0 {
+                    return true;
+                }
+                if (all_occupied & target_bit) != 0 {
+                    break;
+                }
+                r += dr;
+                f += df;
+            }
         }
     }
 
@@ -172,21 +229,12 @@ fn is_valid_square(sq: u8) -> bool {
 ///   there is only one King, it extracts the first element as the target square.
 /// * **Attack Verification:** delegates the heavy lifting to `is_square_attacked`.
 pub fn is_check(board: &Bitboards, color: Color) -> bool {
-    if color == Color::White {
-        let king_squares = Bitboards::return_squares(board.boards[0][5]);
-        if king_squares.is_empty() {
-            return false;
-        }
-        let king = king_squares[0];
-        return is_square_attacked(board, king, color);
-    } else {
-        let king_squares = Bitboards::return_squares(board.boards[1][5]);
-        if king_squares.is_empty() {
-            return false;
-        }
-        let king = king_squares[0];
-        return is_square_attacked(board, king, color);
+    let king_bb = board.boards[color as usize][PieceType::King as usize];
+    if king_bb == 0 {
+        return false;
     }
+    let king_sq = king_bb.trailing_zeros() as u8;
+    is_square_attacked(board, king_sq, color)
 }
 
 /// Executes a move on the provided bitboard state, updating all relevant board metadata.
@@ -249,20 +297,32 @@ pub fn apply_move(board: &mut Bitboards, mv: &Move, color: Color) {
     board.boards[color as usize][mv.piece as usize] &= !from_mask;
 
     // Handle regular captures
+    let mut captured_any = is_en_passant;
     if !is_en_passant {
         for piece_type in 0..6 {
             if board.boards[enemy_color as usize][piece_type] & to_mask != 0 {
                 board.boards[enemy_color as usize][piece_type] &= !to_mask;
+                captured_any = true;
                 break;
             }
         }
     }
 
     // Place piece at destination (handle promotion)
-    if mv.promotion_rights {
-        board.boards[color as usize][PieceType::Queen as usize] |= to_mask; // For simplicity only promotes to queen for now
+    if let Some(promo_piece) = mv.promotion {
+        board.boards[color as usize][promo_piece as usize] |= to_mask;
     } else {
         board.boards[color as usize][mv.piece as usize] |= to_mask;
+    }
+
+    // Update halfmove clock and fullmove number
+    if mv.piece == PieceType::Pawn || captured_any {
+        board.halfmove_clock = 0;
+    } else {
+        board.halfmove_clock = board.halfmove_clock.saturating_add(1);
+    }
+    if color == Color::Black {
+        board.fullmove_number = board.fullmove_number.max(1).saturating_add(1);
     }
 
     // Check if this pawn move creates a new en passant opportunity
